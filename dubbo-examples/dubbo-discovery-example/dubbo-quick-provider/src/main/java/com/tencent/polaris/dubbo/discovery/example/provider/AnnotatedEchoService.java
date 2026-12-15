@@ -29,4 +29,13 @@ public class AnnotatedEchoService implements EchoService {
         System.out.println(echo);
         return echo;
     }
+
+    @DubboService
+    public static class UnversionedEchoService implements EchoService {
+
+        @Override
+        public String echo(String value) {
+            return "echo (no version): " + value;
+        }
+    }
 }
