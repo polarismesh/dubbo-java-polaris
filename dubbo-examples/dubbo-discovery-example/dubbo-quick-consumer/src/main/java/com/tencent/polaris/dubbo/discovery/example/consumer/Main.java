@@ -78,6 +78,9 @@ public class Main {
                 case "echo":
                     response = consumer.doEcho(echoValue);
                     break;
+                case "echoWithoutVersion":
+                    response = consumer.doEchoWithoutVersion(echoValue);
+                    break;
             }
             exchange.sendResponseHeaders(200, 0);
             OutputStream os = exchange.getResponseBody();

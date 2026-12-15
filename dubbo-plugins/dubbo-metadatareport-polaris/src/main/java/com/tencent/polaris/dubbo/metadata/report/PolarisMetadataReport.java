@@ -55,6 +55,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.dubbo.common.constants.CommonConstants.PROVIDER_SIDE;
 import static org.apache.dubbo.metadata.MetadataConstants.REPORT_CONSUMER_URL_KEY;
 
 public class PolarisMetadataReport extends AbstractMetadataReport {
@@ -66,6 +67,10 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     private final ProviderAPI providerAPI;
 
     private final ConsumerAPI consumerAPI;
+
+    private final Object providerDefinitionLock = new Object();
+
+    private final Map<List<String>, Map<String, InterfaceDescriptor>> providerDefinitions = new HashMap<>();
 
     private final Object mappingLock = new Object();
 
@@ -89,8 +94,24 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     // 保存应用的元数据
     @Override
     protected void doStoreProviderMetadata(MetadataIdentifier providerMetadataIdentifier, String serviceDefinitions) {
-        reportServiceContract(toDescriptor(providerMetadataIdentifier, serviceDefinitions));
-        another.ifPresent(proxyReport -> proxyReport.doStoreProviderMetadata(providerMetadataIdentifier, serviceDefinitions));
+        try {
+            storeProviderDefinition(providerMetadataIdentifier, serviceDefinitions);
+        } finally {
+            another.ifPresent(proxyReport -> proxyReport.doStoreProviderMetadata(providerMetadataIdentifier, serviceDefinitions));
+        }
+    }
+
+    private void storeProviderDefinition(MetadataIdentifier identifier, String serviceDefinition) {
+        ReportServiceContractRequest request = toDescriptor(identifier, serviceDefinition);
+        List<String> contractKey = Arrays.asList(request.getName(), request.getService(), request.getVersion());
+        synchronized (providerDefinitionLock) {
+            Map<String, InterfaceDescriptor> localDefinitions = providerDefinitions.computeIfAbsent(
+                    contractKey, key -> new LinkedHashMap<>());
+            InterfaceDescriptor current = request.getInterfaceDescriptors().get(0);
+            localDefinitions.put(current.getPath(), current);
+            request.setInterfaceDescriptors(new ArrayList<>(localDefinitions.values()));
+            sendServiceContract(request);
+        }
     }
 
     @Override
@@ -114,10 +135,11 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
 
         List<ServiceContractProto.InterfaceDescriptor> descriptors = result.get().getInterfacesList();
         for (ServiceContractProto.InterfaceDescriptor descriptor : descriptors) {
-            if (!Objects.equals(descriptor.getName(), metadataIdentifier.getIdentifierKey())) {
-                continue;
+            if (Objects.equals(descriptor.getName(), metadataIdentifier.getIdentifierKey())
+                    || (PROVIDER_SIDE.equals(metadataIdentifier.getSide()) && descriptor.getMethod().isEmpty()
+                    && Objects.equals(descriptor.getPath(), metadataIdentifier.getServiceInterface()))) {
+                return descriptor.getContent();
             }
-            return descriptor.getContent();
         }
         return null;
     }
@@ -250,10 +272,8 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
      * @param req {@link ReportServiceContractRequest}
      */
     private boolean reportServiceContract(ReportServiceContractRequest req) {
-        req.setNamespace(config.getNamespace());
-        req.setProtocol(Consts.DUBBO_PROTOCOL);
         try {
-            providerAPI.reportServiceContract(req);
+            sendServiceContract(req);
             return true;
         } catch (PolarisException e) {
             logger.error(
@@ -264,6 +284,12 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
             );
             return false;
         }
+    }
+
+    private void sendServiceContract(ReportServiceContractRequest request) {
+        request.setNamespace(config.getNamespace());
+        request.setProtocol(Consts.DUBBO_PROTOCOL);
+        providerAPI.reportServiceContract(request);
     }
 
     // ------- 和 Dubbo3 应用级注册发现有关的操作 --------

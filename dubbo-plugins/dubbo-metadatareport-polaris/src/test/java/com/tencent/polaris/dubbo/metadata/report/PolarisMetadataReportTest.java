@@ -22,6 +22,7 @@ import com.tencent.polaris.api.core.ProviderAPI;
 import com.tencent.polaris.api.exception.ErrorCode;
 import com.tencent.polaris.api.exception.PolarisException;
 import com.tencent.polaris.api.exception.ServerCodes;
+import com.tencent.polaris.api.plugin.server.InterfaceDescriptor;
 import com.tencent.polaris.api.plugin.server.ReportServiceContractRequest;
 import com.tencent.polaris.api.pojo.ServiceRule;
 import com.tencent.polaris.api.rpc.GetServiceContractRequest;
@@ -36,6 +37,7 @@ import org.apache.dubbo.common.utils.JsonUtils;
 import org.apache.dubbo.metadata.MappingChangedEvent;
 import org.apache.dubbo.metadata.MappingListener;
 import org.apache.dubbo.metadata.MetadataInfo;
+import org.apache.dubbo.metadata.report.identifier.MetadataIdentifier;
 import org.apache.dubbo.metadata.report.identifier.SubscriberMetadataIdentifier;
 import org.apache.dubbo.metadata.report.support.AbstractMetadataReport;
 import org.apache.dubbo.metadata.report.support.WrapAbstractMetadataReport;
@@ -61,6 +63,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 public class PolarisMetadataReportTest {
 
@@ -113,6 +116,80 @@ public class PolarisMetadataReportTest {
         if (report != null) {
             report.destroy();
         }
+    }
+
+    @Test
+    public void providerMetadataAccumulatesLocalDefinitionsWithoutReadingRemoteContract() {
+        MetadataIdentifier first = providerIdentifier(SERVICE_KEY, "", "demo-group");
+        MetadataIdentifier second = providerIdentifier("com.example.SecondService", "", "demo-group");
+
+        report.doStoreProviderMetadata(first, "first definition");
+        report.doStoreProviderMetadata(second, "second definition");
+        report.doStoreProviderMetadata(first, "updated definition");
+
+        Mockito.verifyNoInteractions(consumerAPI);
+        ArgumentCaptor<ReportServiceContractRequest> writes = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
+        Mockito.verify(providerAPI, Mockito.times(3)).reportServiceContract(writes.capture());
+        Assert.assertEquals(1, writes.getAllValues().get(0).getInterfaceDescriptors().size());
+        Assert.assertEquals(2, writes.getAllValues().get(1).getInterfaceDescriptors().size());
+        ReportServiceContractRequest lastWrite = writes.getValue();
+        Assert.assertEquals("dubbo::metadata::demo-group::provider::demo-provider", lastWrite.getName());
+        Map<String, String> definitions = lastWrite.getInterfaceDescriptors().stream()
+                .collect(Collectors.toMap(InterfaceDescriptor::getPath, InterfaceDescriptor::getContent));
+        Assert.assertEquals(2, definitions.size());
+        Assert.assertEquals("updated definition", definitions.get(first.getServiceInterface()));
+        Assert.assertEquals("second definition", definitions.get(second.getServiceInterface()));
+    }
+
+    @Test
+    public void providerMetadataKeepsVersionsAndGroupsInSeparateContracts() {
+        MetadataIdentifier unversioned = providerIdentifier("com.example.GreetingService", "", "");
+        MetadataIdentifier versioned = providerIdentifier("com.example.EchoService", "1.0.0", "");
+        MetadataIdentifier grouped = providerIdentifier(SERVICE_KEY, "1.0.0", "other-group");
+        report.doStoreProviderMetadata(unversioned, "greeting definition");
+        report.doStoreProviderMetadata(versioned, "echo definition");
+        report.doStoreProviderMetadata(grouped, "grouped definition");
+
+        ArgumentCaptor<ReportServiceContractRequest> writes = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
+        Mockito.verify(providerAPI, Mockito.times(3)).reportServiceContract(writes.capture());
+        ReportServiceContractRequest versionedWrite = writes.getAllValues().get(1);
+        Assert.assertEquals("dubbo::metadata::1.0.0::provider::demo-provider", versionedWrite.getName());
+        Assert.assertEquals("1.0.0", versionedWrite.getVersion());
+        Assert.assertEquals(1, versionedWrite.getInterfaceDescriptors().size());
+        Assert.assertEquals(versioned.getServiceInterface(), versionedWrite.getInterfaceDescriptors().get(0).getPath());
+        Assert.assertEquals("dubbo::metadata::1.0.0::other-group::provider::demo-provider", writes.getValue().getName());
+        Assert.assertEquals(1, writes.getValue().getInterfaceDescriptors().size());
+    }
+
+    @Test
+    public void providerMetadataRetainsDefinitionsAfterFailedReport() {
+        MetadataIdentifier first = providerIdentifier(SERVICE_KEY, "", "demo-group");
+        MetadataIdentifier second = providerIdentifier("com.example.SecondService", "", "demo-group");
+        PolarisException timeout = new PolarisException(ErrorCode.API_TIMEOUT);
+        Mockito.when(providerAPI.reportServiceContract(Mockito.any(ReportServiceContractRequest.class)))
+                .thenThrow(timeout).thenReturn(null);
+
+        Assert.assertSame(timeout, Assert.assertThrows(PolarisException.class,
+                () -> report.doStoreProviderMetadata(first, "first definition")));
+        report.doStoreProviderMetadata(second, "second definition");
+
+        ArgumentCaptor<ReportServiceContractRequest> writes = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
+        Mockito.verify(providerAPI, Mockito.times(2)).reportServiceContract(writes.capture());
+        Assert.assertEquals(2, writes.getValue().getInterfaceDescriptors().size());
+    }
+
+    @Test
+    public void getProviderDefinitionUsesInterfacePathWhenDescriptorsShareContractName() {
+        String contractName = "dubbo::metadata::1.0.0::provider::demo-provider";
+        ServiceRuleResponse response = responseWithContract(ServiceContractProto.ServiceContract.newBuilder()
+                .addInterfaces(ServiceContractProto.InterfaceDescriptor.newBuilder()
+                        .setName(contractName).setPath("com.example.SecondService").setContent("second definition"))
+                .addInterfaces(ServiceContractProto.InterfaceDescriptor.newBuilder()
+                        .setName(contractName).setPath(SERVICE_KEY).setContent("first definition"))
+                .build());
+        Mockito.when(consumerAPI.getServiceContract(Mockito.any(GetServiceContractRequest.class))).thenReturn(response);
+
+        Assert.assertEquals("first definition", report.getServiceDefinition(providerIdentifier(SERVICE_KEY, "1.0.0", "")));
     }
 
     @Test
@@ -555,6 +632,10 @@ public class PolarisMetadataReportTest {
         MetadataInfo.ServiceInfo service = appMetadata("revision-1").getServices().values().iterator().next();
         return ServiceContractProto.ServiceContract.newBuilder().addInterfaces(
                 ServiceContractProto.InterfaceDescriptor.newBuilder().setPath(SERVICE_KEY).setContent(JsonUtils.toJson(service))).build();
+    }
+
+    private MetadataIdentifier providerIdentifier(String serviceInterface, String version, String group) {
+        return new MetadataIdentifier(serviceInterface, version, group, "provider", "demo-provider");
     }
 
     private Runnable pollingTask() {
