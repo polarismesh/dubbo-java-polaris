@@ -70,6 +70,11 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
 
     private final Object providerDefinitionLock = new Object();
 
+    // Provider interface definitions reported by this process, keyed by contract. Entries are only added or
+    // replaced: Dubbo's MetadataReport has no hook for removing a provider definition, so an interface that is
+    // unexported, or re-exported with another version or group, stays here until the process exits and is re-sent
+    // with every later report (including cycle-report). Each replica reports its own full list, so replicas with
+    // different interface sets (for example during a rolling upgrade) still replace each other's contract.
     private final Map<List<String>, Map<String, InterfaceDescriptor>> providerDefinitions = new HashMap<>();
 
     private final Object mappingLock = new Object();
