@@ -31,6 +31,9 @@ public class GreetingServiceConsumer {
     @DubboReference(version = "1.0.0")
     private EchoService echoService;
 
+    @DubboReference
+    private EchoService unversionedEchoService;
+
     public String doSayHello(String name) {
         return greetingService.sayHello(name);
     }
@@ -41,5 +44,9 @@ public class GreetingServiceConsumer {
 
     public String doEcho(String value) {
         return echoService.echo(value);
+    }
+
+    public String doEchoWithoutVersion(String value) {
+        return unversionedEchoService.echo(value);
     }
 }
