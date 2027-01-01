@@ -17,6 +17,9 @@
 
 package com.tencent.polaris.dubbo.metadata.report;
 
+import static org.apache.dubbo.common.constants.CommonConstants.PROVIDER_SIDE;
+import static org.apache.dubbo.metadata.MetadataConstants.REPORT_CONSUMER_URL_KEY;
+
 import com.tencent.polaris.api.core.ConsumerAPI;
 import com.tencent.polaris.api.core.ProviderAPI;
 import com.tencent.polaris.api.exception.PolarisException;
@@ -28,12 +31,28 @@ import com.tencent.polaris.api.rpc.GetServiceContractRequest;
 import com.tencent.polaris.api.rpc.ServiceRuleResponse;
 import com.tencent.polaris.api.utils.CollectionUtils;
 import com.tencent.polaris.api.utils.StringUtils;
-import com.tencent.polaris.common.context.Context;
 import com.tencent.polaris.common.config.PolarisConfig;
+import com.tencent.polaris.common.context.Context;
 import com.tencent.polaris.common.registry.PolarisOperator;
 import com.tencent.polaris.common.registry.PolarisOperators;
 import com.tencent.polaris.common.utils.Consts;
 import com.tencent.polaris.specification.api.v1.service.manage.ServiceContractProto;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.config.configcenter.ConfigItem;
@@ -47,16 +66,6 @@ import org.apache.dubbo.metadata.report.identifier.ServiceMetadataIdentifier;
 import org.apache.dubbo.metadata.report.identifier.SubscriberMetadataIdentifier;
 import org.apache.dubbo.metadata.report.support.AbstractMetadataReport;
 import org.apache.dubbo.metadata.report.support.WrapAbstractMetadataReport;
-
-import java.util.*;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-
-import static org.apache.dubbo.common.constants.CommonConstants.PROVIDER_SIDE;
-import static org.apache.dubbo.metadata.MetadataConstants.REPORT_CONSUMER_URL_KEY;
 
 public class PolarisMetadataReport extends AbstractMetadataReport {
 
@@ -80,11 +89,9 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     private final Object mappingLock = new Object();
 
     private final Map<String, MappingSubscription> mappingSubscriptions = new HashMap<>();
-
+    private final ScheduledExecutorService fetchMappingExecutor = Executors.newScheduledThreadPool(4,
+            new NamedThreadFactory("polaris-metadata-report"));
     private volatile boolean destroyed;
-
-    private final ScheduledExecutorService fetchMappingExecutor = Executors.newScheduledThreadPool(4, new NamedThreadFactory("polaris-metadata-report"));
-
     private Optional<WrapAbstractMetadataReport> another;
 
     PolarisMetadataReport(URL url) {
@@ -94,6 +101,37 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
         this.providerAPI = operator.getProviderAPI();
         this.consumerAPI = operator.getConsumerAPI();
         this.another = MultiReportUtil.buildAnother(applicationModel, url);
+    }
+
+    private static Set<String> getAppNames(ServiceContractProto.ServiceContract contract) {
+        Set<String> applications = new HashSet<>();
+        for (ServiceContractProto.InterfaceDescriptor descriptor : contract.getInterfacesList()) {
+            applications.add(descriptor.getPath());
+        }
+        return applications;
+    }
+
+    private static String formatMappingName(String key) {
+        String tmpl = "dubbo::mapping::%s";
+        return String.format(tmpl, key);
+    }
+
+    private static String formatAppMetaName(SubscriberMetadataIdentifier identifier) {
+        String tmpl = "dubbo::metadata::%s::%s";
+        return String.format(tmpl, identifier.getApplication(), identifier.getRevision());
+    }
+
+    private static String formatMetadataIdentifier(MetadataIdentifier identifier) {
+        String tmpl = "dubbo::metadata::";
+        if (StringUtils.isNotBlank(identifier.getVersion())) {
+            tmpl += identifier.getVersion() + "::";
+        }
+        if (StringUtils.isNotBlank(identifier.getGroup())) {
+            tmpl += identifier.getGroup() + "::";
+        }
+        tmpl += identifier.getSide() + "::";
+        tmpl += identifier.getApplication();
+        return tmpl;
     }
 
     // 保存应用的元数据
@@ -106,7 +144,8 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
             primaryFailure = failure;
         }
         try {
-            another.ifPresent(proxyReport -> proxyReport.doStoreProviderMetadata(providerMetadataIdentifier, serviceDefinitions));
+            another.ifPresent(
+                    proxyReport -> proxyReport.doStoreProviderMetadata(providerMetadataIdentifier, serviceDefinitions));
         } catch (RuntimeException secondaryFailure) {
             if (primaryFailure == null) {
                 throw secondaryFailure;
@@ -134,11 +173,13 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     }
 
     @Override
-    protected void doStoreConsumerMetadata(MetadataIdentifier consumerMetadataIdentifier, String serviceParameterString) {
+    protected void doStoreConsumerMetadata(MetadataIdentifier consumerMetadataIdentifier,
+            String serviceParameterString) {
         if (getUrl().getParameter(REPORT_CONSUMER_URL_KEY, false)) {
             reportServiceContract(toDescriptor(consumerMetadataIdentifier, serviceParameterString));
         }
-        another.ifPresent(proxyReport -> proxyReport.doStoreConsumerMetadata(consumerMetadataIdentifier, serviceParameterString));
+        another.ifPresent(
+                proxyReport -> proxyReport.doStoreConsumerMetadata(consumerMetadataIdentifier, serviceParameterString));
     }
 
     @Override
@@ -213,16 +254,21 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
             }
         } catch (PolarisException e) {
             logger.error(formatCode(e.getCode()), e.getMessage(), request.toString(), "get app metadata fail");
-            return another.map(proxyReport -> proxyReport.getMetadataReport().getAppMetadata(identifier, instanceMetadata)).orElse(null);
+            return another.map(
+                            proxyReport -> proxyReport.getMetadataReport().getAppMetadata(identifier, instanceMetadata))
+                    .orElse(null);
         }
         if (!result.isPresent()) {
             // 降级，由兜底的 MetadataReport 进行处理
-            return another.map(proxyReport -> proxyReport.getMetadataReport().getAppMetadata(identifier, instanceMetadata)).orElse(null);
+            return another.map(
+                            proxyReport -> proxyReport.getMetadataReport().getAppMetadata(identifier, instanceMetadata))
+                    .orElse(null);
         }
 
         Map<String, MetadataInfo.ServiceInfo> serviceInfos = new HashMap<>();
         for (ServiceContractProto.InterfaceDescriptor descriptor : result.get().getInterfacesList()) {
-            MetadataInfo.ServiceInfo serviceInfo = JsonUtils.toJavaObject(descriptor.getContent(), MetadataInfo.ServiceInfo.class);
+            MetadataInfo.ServiceInfo serviceInfo = JsonUtils.toJavaObject(descriptor.getContent(),
+                    MetadataInfo.ServiceInfo.class);
             serviceInfos.put(serviceInfo.getMatchKey(), serviceInfo);
         }
         if (CollectionUtils.isEmpty(serviceInfos)) {
@@ -254,6 +300,9 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
 
         return request;
     }
+
+    // ------- 和 Dubbo3 应用级注册发现有关的操作 --------
+    // ------- 这里必须实现，否则就需要用户指定 providerBy ------
 
     /**
      * 获取服务契约的通用调用接口
@@ -315,16 +364,13 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
         providerAPI.reportServiceContract(request);
     }
 
-    // ------- 和 Dubbo3 应用级注册发现有关的操作 --------
-    // ------- 这里必须实现，否则就需要用户指定 providerBy ------
-
     /**
      * 存储 dubbo 的接口-应用的 mapping 数据时，这里对接的北极星的服务契约时，服务、版本信息为空，必须显示设置
      * InterfaceDescriptor -> 作为记录 dubbo 应用数据
      *
-     * @param serviceKey  dubbo 接口名称
+     * @param serviceKey dubbo 接口名称
      * @param application dubbo 应用名称
-     * @param url         {@link URL}
+     * @param url {@link URL}
      * @return 返回接口-应用 mapping 数据是否发布成功
      */
     @Override
@@ -332,7 +378,8 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
         // 直接上报mapping数据会导致提供相同接口的其他应用的mapping数据被覆写。
         // 这里应该是追加写入应用-接口mapping数据。
         // 1. 先获取初始mapping，过滤掉当前serviceKey对应的mapping
-        another.ifPresent(proxyReport -> proxyReport.getMetadataReport().registerServiceAppMapping(serviceKey, application, url));
+        another.ifPresent(
+                proxyReport -> proxyReport.getMetadataReport().registerServiceAppMapping(serviceKey, application, url));
         GetServiceContractRequest getServiceContractRequest = new GetServiceContractRequest();
         getServiceContractRequest.setName(formatMappingName(serviceKey));
         getServiceContractRequest.setService("");
@@ -393,26 +440,19 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
         }
     }
 
-    private static Set<String> getAppNames(ServiceContractProto.ServiceContract contract) {
-        Set<String> applications = new HashSet<>();
-        for (ServiceContractProto.InterfaceDescriptor descriptor : contract.getInterfacesList()) {
-            applications.add(descriptor.getPath());
-        }
-        return applications;
-    }
-
     /**
      * dubbo 根据 serviceKey（接口名称）查找提供该接口的 application 到底有哪些
      *
      * @param serviceKey dubbo 的 interface name
-     * @param url        {@link URL}
+     * @param url {@link URL}
      * @return {@link Set<String>} 提供此接口的所用应用列表名称
      */
     @Override
     public Set<String> getServiceAppMapping(String serviceKey, URL url) {
         Set<String> result = commonGetServiceAppMapping(serviceKey, url);
         if (CollectionUtils.isEmpty(result) && !destroyed) {
-            return another.map(proxyReport -> proxyReport.getMetadataReport().getServiceAppMapping(serviceKey, url)).orElse(Collections.emptySet());
+            return another.map(proxyReport -> proxyReport.getMetadataReport().getServiceAppMapping(serviceKey, url))
+                    .orElse(Collections.emptySet());
         }
         return result;
     }
@@ -497,53 +537,6 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
         return "POLARIS:" + val;
     }
 
-    private final class FetchMapping implements Runnable {
-
-        private final String serviceKey;
-
-        private final MappingSubscription subscription;
-
-        private FetchMapping(String serviceKey, MappingSubscription subscription) {
-            this.serviceKey = serviceKey;
-            this.subscription = subscription;
-        }
-
-        @Override
-        public void run() {
-            try {
-                synchronized (mappingLock) {
-                    if (!isCurrent(serviceKey, subscription)) {
-                        return;
-                    }
-                }
-                Optional<ServiceContractProto.ServiceContract> result = getMappingContract(serviceKey);
-                List<MappingWatch> listeners;
-                ServiceContractProto.ServiceContract contract;
-                synchronized (mappingLock) {
-                    if (!isCurrent(serviceKey, subscription) || !result.isPresent()) {
-                        return;
-                    }
-                    contract = result.get();
-                    if (subscription.contract != null && Objects.equals(subscription.contract.getRevision(), contract.getRevision())) {
-                        return;
-                    }
-                    subscription.contract = contract;
-                    listeners = new ArrayList<>(subscription.listeners.values());
-                }
-                MappingChangedEvent event = new MappingChangedEvent(serviceKey, getAppNames(contract));
-                listeners.forEach(listener -> listener.onEvent(event));
-            } catch (Throwable e) {
-                logger.error(
-                        "-1",
-                        e.getMessage(),
-                        serviceKey,
-                        "fetch dubbo mapping fail",
-                        e
-                );
-            }
-        }
-    }
-
     // -------- 仅用于 multi-metadata-report 情况下使用
     @Override
     public ConfigItem getConfigItem(String key, String group) {
@@ -551,9 +544,11 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     }
 
     @Override
-    public boolean registerServiceAppMapping(String serviceInterface, String defaultMappingGroup, String newConfigContent, Object ticket) {
+    public boolean registerServiceAppMapping(String serviceInterface, String defaultMappingGroup,
+            String newConfigContent, Object ticket) {
         return another.map(proxyReport -> proxyReport.getMetadataReport().
-                registerServiceAppMapping(serviceInterface, defaultMappingGroup, newConfigContent, ticket)).orElse(false);
+                        registerServiceAppMapping(serviceInterface, defaultMappingGroup, newConfigContent, ticket))
+                .orElse(false);
     }
 
     // -------- dubbo metadata-report 定义了接口，但是实际以及没有任何调用 ---------
@@ -591,8 +586,8 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
      * dubbo 根据 serviceKey（接口名称）查找提供该接口的 application 到底有哪些
      *
      * @param serviceKey dubbo 的 interface name
-     * @param listener   {@link MappingListener}
-     * @param url        {@link URL}
+     * @param listener {@link MappingListener}
+     * @param url {@link URL}
      * @return {@link Set<String>} 提供此接口的所用应用列表名称
      */
     @Override
@@ -639,13 +634,63 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     }
 
     private static class MappingSubscription {
+
         private final Map<MappingListener, MappingWatch> listeners = new HashMap<>();
         private final CompletableFuture<Optional<ServiceContractProto.ServiceContract>> initialResult = new CompletableFuture<>();
         private ServiceContractProto.ServiceContract contract;
         private ScheduledFuture<?> task;
     }
 
+    private final class FetchMapping implements Runnable {
+
+        private final String serviceKey;
+
+        private final MappingSubscription subscription;
+
+        private FetchMapping(String serviceKey, MappingSubscription subscription) {
+            this.serviceKey = serviceKey;
+            this.subscription = subscription;
+        }
+
+        @Override
+        public void run() {
+            try {
+                synchronized (mappingLock) {
+                    if (!isCurrent(serviceKey, subscription)) {
+                        return;
+                    }
+                }
+                Optional<ServiceContractProto.ServiceContract> result = getMappingContract(serviceKey);
+                List<MappingWatch> listeners;
+                ServiceContractProto.ServiceContract contract;
+                synchronized (mappingLock) {
+                    if (!isCurrent(serviceKey, subscription) || !result.isPresent()) {
+                        return;
+                    }
+                    contract = result.get();
+                    if (subscription.contract != null && Objects.equals(subscription.contract.getRevision(),
+                            contract.getRevision())) {
+                        return;
+                    }
+                    subscription.contract = contract;
+                    listeners = new ArrayList<>(subscription.listeners.values());
+                }
+                MappingChangedEvent event = new MappingChangedEvent(serviceKey, getAppNames(contract));
+                listeners.forEach(listener -> listener.onEvent(event));
+            } catch (Throwable e) {
+                logger.error(
+                        "-1",
+                        e.getMessage(),
+                        serviceKey,
+                        "fetch dubbo mapping fail",
+                        e
+                );
+            }
+        }
+    }
+
     private final class MappingWatch implements MappingListener {
+
         private final String serviceKey;
         private final MappingListener listener;
         private final URL url;
@@ -675,7 +720,8 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
             active = false;
             if (fallbackSubscribed) {
                 fallbackSubscribed = false;
-                another.ifPresent(proxyReport -> proxyReport.getMetadataReport().removeServiceAppMappingListener(serviceKey, this));
+                another.ifPresent(proxyReport -> proxyReport.getMetadataReport()
+                        .removeServiceAppMappingListener(serviceKey, this));
             }
         }
 
@@ -690,7 +736,8 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
                     result.addAll(getAppNames(subscription.contract));
                 }
             }
-            another.ifPresent(proxyReport -> result.addAll(proxyReport.getMetadataReport().getServiceAppMapping(serviceKey, url)));
+            another.ifPresent(proxyReport -> result.addAll(
+                    proxyReport.getMetadataReport().getServiceAppMapping(serviceKey, url)));
             if (active) {
                 listener.onEvent(new MappingChangedEvent(serviceKey, result));
             }
@@ -703,28 +750,5 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
                 listener.stop();
             }
         }
-    }
-
-    private static String formatMappingName(String key) {
-        String tmpl = "dubbo::mapping::%s";
-        return String.format(tmpl, key);
-    }
-
-    private static String formatAppMetaName(SubscriberMetadataIdentifier identifier) {
-        String tmpl = "dubbo::metadata::%s::%s";
-        return String.format(tmpl, identifier.getApplication(), identifier.getRevision());
-    }
-
-    private static String formatMetadataIdentifier(MetadataIdentifier identifier) {
-        String tmpl = "dubbo::metadata::";
-        if (StringUtils.isNotBlank(identifier.getVersion())) {
-            tmpl += identifier.getVersion() + "::";
-        }
-        if (StringUtils.isNotBlank(identifier.getGroup())) {
-            tmpl += identifier.getGroup() + "::";
-        }
-        tmpl += identifier.getSide() + "::";
-        tmpl += identifier.getApplication();
-        return tmpl;
     }
 }
