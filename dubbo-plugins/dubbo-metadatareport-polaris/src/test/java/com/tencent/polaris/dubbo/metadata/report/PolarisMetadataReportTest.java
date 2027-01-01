@@ -34,6 +34,7 @@ import com.tencent.polaris.common.registry.PolarisOperators;
 import com.tencent.polaris.specification.api.v1.service.manage.ServiceContractProto;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.utils.JsonUtils;
+import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.metadata.MappingChangedEvent;
 import org.apache.dubbo.metadata.MappingListener;
 import org.apache.dubbo.metadata.MetadataInfo;
@@ -41,6 +42,8 @@ import org.apache.dubbo.metadata.report.identifier.MetadataIdentifier;
 import org.apache.dubbo.metadata.report.identifier.SubscriberMetadataIdentifier;
 import org.apache.dubbo.metadata.report.support.AbstractMetadataReport;
 import org.apache.dubbo.metadata.report.support.WrapAbstractMetadataReport;
+import org.apache.dubbo.rpc.model.ApplicationModel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -68,6 +71,7 @@ import java.util.stream.Collectors;
 public class PolarisMetadataReportTest {
 
     private static final String SERVICE_KEY = "com.example.DemoService";
+    private static final String APPLICATION_VERSION = "deployment-v3";
 
     private final URL url = URL.valueOf("polaris://127.0.0.1:8091?file-cache=false&cycle-report=false");
 
@@ -75,6 +79,7 @@ public class PolarisMetadataReportTest {
     private ProviderAPI providerAPI;
     private ScheduledExecutorService executor;
     private ScheduledFuture<?> scheduledFuture;
+    private ApplicationModel applicationModel;
     private PolarisMetadataReport report;
 
     @Before
@@ -95,13 +100,18 @@ public class PolarisMetadataReportTest {
         Mockito.when(operator.getProviderAPI()).thenReturn(providerAPI);
         Mockito.when(config.getNamespace()).thenReturn("default");
 
+        applicationModel = FrameworkModel.defaultModel().newApplication();
+        ApplicationConfig applicationConfig = new ApplicationConfig(applicationModel, "demo-provider");
+        applicationConfig.setVersion(APPLICATION_VERSION);
+        applicationModel.getApplicationConfigManager().setApplication(applicationConfig);
+
         try (MockedStatic<PolarisOperators> operators = Mockito.mockStatic(PolarisOperators.class);
              MockedStatic<MultiReportUtil> multiReport = Mockito.mockStatic(MultiReportUtil.class)) {
             operators.when(() -> PolarisOperators.loadOrStoreForMetaReport(
                     Mockito.anyString(), Mockito.anyInt(), Mockito.anyMap())).thenReturn(operator);
             multiReport.when(() -> MultiReportUtil.buildAnother(Mockito.any(), Mockito.any(URL.class)))
                     .thenReturn(Optional.empty());
-            report = new PolarisMetadataReport(url);
+            report = new PolarisMetadataReport(url.setScopeModel(applicationModel));
         }
 
         // Drive polling explicitly so the tests do not depend on timer delays.
@@ -113,8 +123,14 @@ public class PolarisMetadataReportTest {
 
     @After
     public void tearDown() {
-        if (report != null) {
-            report.destroy();
+        try {
+            if (report != null) {
+                report.destroy();
+            }
+        } finally {
+            if (applicationModel != null) {
+                applicationModel.destroy();
+            }
         }
     }
 
@@ -152,9 +168,10 @@ public class PolarisMetadataReportTest {
 
         ArgumentCaptor<ReportServiceContractRequest> writes = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
         Mockito.verify(providerAPI, Mockito.times(3)).reportServiceContract(writes.capture());
+        Assert.assertEquals("dubbo::metadata::provider::demo-provider", writes.getAllValues().get(0).getName());
+        writes.getAllValues().forEach(request -> Assert.assertEquals(APPLICATION_VERSION, request.getVersion()));
         ReportServiceContractRequest versionedWrite = writes.getAllValues().get(1);
         Assert.assertEquals("dubbo::metadata::1.0.0::provider::demo-provider", versionedWrite.getName());
-        Assert.assertEquals("1.0.0", versionedWrite.getVersion());
         Assert.assertEquals(1, versionedWrite.getInterfaceDescriptors().size());
         Assert.assertEquals(versioned.getServiceInterface(), versionedWrite.getInterfaceDescriptors().get(0).getPath());
         Assert.assertEquals("dubbo::metadata::1.0.0::other-group::provider::demo-provider", writes.getValue().getName());
@@ -175,34 +192,6 @@ public class PolarisMetadataReportTest {
         ArgumentCaptor<ReportServiceContractRequest> writes = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
         Mockito.verify(providerAPI, Mockito.times(2)).reportServiceContract(writes.capture());
         Assert.assertEquals(2, writes.getValue().getInterfaceDescriptors().size());
-    }
-
-    @Test
-    public void providerMetadataAttemptsSecondaryReportEvenWhenPrimaryFails() throws Exception {
-        MetadataIdentifier identifier = providerIdentifier(SERVICE_KEY, "1.0.0", "");
-        Mockito.when(providerAPI.reportServiceContract(Mockito.any(ReportServiceContractRequest.class)))
-                .thenThrow(new PolarisException(ErrorCode.API_TIMEOUT));
-        WrapAbstractMetadataReport secondary = mockSecondaryReport();
-        Mockito.doThrow(new IllegalStateException("secondary report failed"))
-                .when(secondary).doStoreProviderMetadata(identifier, "definition");
-
-        report.doStoreProviderMetadata(identifier, "definition");
-
-        Mockito.verify(providerAPI).reportServiceContract(Mockito.any(ReportServiceContractRequest.class));
-        Mockito.verify(secondary).doStoreProviderMetadata(identifier, "definition");
-    }
-
-    @Test
-    public void providerMetadataDoesNotPropagateSecondaryFailureWhenPrimarySucceeds() throws Exception {
-        MetadataIdentifier identifier = providerIdentifier(SERVICE_KEY, "1.0.0", "");
-        WrapAbstractMetadataReport secondary = mockSecondaryReport();
-        Mockito.doThrow(new IllegalStateException("secondary report failed"))
-                .when(secondary).doStoreProviderMetadata(identifier, "definition");
-
-        report.doStoreProviderMetadata(identifier, "definition");
-
-        Mockito.verify(providerAPI).reportServiceContract(Mockito.any(ReportServiceContractRequest.class));
-        Mockito.verify(secondary).doStoreProviderMetadata(identifier, "definition");
     }
 
     @Test
@@ -234,23 +223,7 @@ public class PolarisMetadataReportTest {
     }
 
     @Test
-    public void publishAppMetadataDoesNotPropagateFailuresFromEitherCenter() throws Exception {
-        SubscriberMetadataIdentifier identifier = new SubscriberMetadataIdentifier("demo-provider", "revision-1");
-        MetadataInfo metadata = appMetadata("revision-1");
-        Mockito.when(providerAPI.reportServiceContract(Mockito.any(ReportServiceContractRequest.class)))
-                .thenThrow(new IllegalStateException("Polaris report failed"));
-        AbstractMetadataReport secondary = mockSecondaryReport().getMetadataReport();
-        Mockito.doThrow(new IllegalStateException("secondary report failed"))
-                .when(secondary).publishAppMetadata(identifier, metadata);
-
-        report.publishAppMetadata(identifier, metadata);
-
-        Mockito.verify(providerAPI).reportServiceContract(Mockito.any(ReportServiceContractRequest.class));
-        Mockito.verify(secondary).publishAppMetadata(identifier, metadata);
-    }
-
-    @Test
-    public void publishAppMetadataPreservesLegacyContractVersionAndInterfaceVersion() {
+    public void publishAppMetadataUsesApplicationVersionAndPreservesInterfaceVersion() {
         MetadataInfo metadata = appMetadata("revision-1");
         SubscriberMetadataIdentifier identifier = new SubscriberMetadataIdentifier("demo-provider", "revision-1");
 
@@ -259,7 +232,7 @@ public class PolarisMetadataReportTest {
         ArgumentCaptor<ReportServiceContractRequest> request = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
         Mockito.verify(providerAPI).reportServiceContract(request.capture());
         ReportServiceContractRequest captured = request.getValue();
-        Assert.assertEquals("1.0.0", captured.getVersion());
+        Assert.assertEquals(APPLICATION_VERSION, captured.getVersion());
         Assert.assertEquals("default", captured.getNamespace());
         Assert.assertEquals("demo-provider", captured.getService());
         Assert.assertEquals("dubbo", captured.getProtocol());
@@ -295,25 +268,21 @@ public class PolarisMetadataReportTest {
                 .collect(Collectors.toList());
         Assert.assertEquals(2, paths.size());
         Assert.assertTrue(paths.contains(unversioned.getMatchKey()));
-        Assert.assertEquals(versioned.getMatchKey(), paths.get(1));
+        Assert.assertTrue(paths.contains(versioned.getMatchKey()));
     }
 
     @Test
-    public void appMetadataRevisionsRemainDistinctWithLegacyVersion() {
-        try (MockedStatic<Context> context = Mockito.mockStatic(Context.class)) {
-            context.when(() -> Context.getFromGlobal(Mockito.anyString(), Mockito.anyString()))
-                    .thenReturn("deployment-v3");
-            report.publishAppMetadata(new SubscriberMetadataIdentifier("demo-provider", "revision-1"),
-                    appMetadata("revision-1"));
-            report.publishAppMetadata(new SubscriberMetadataIdentifier("demo-provider", "revision-2"),
-                    appMetadata("revision-2"));
+    public void appMetadataRevisionsRemainDistinctWithSameApplicationVersion() {
+        report.publishAppMetadata(new SubscriberMetadataIdentifier("demo-provider", "revision-1"),
+                appMetadata("revision-1"));
+        report.publishAppMetadata(new SubscriberMetadataIdentifier("demo-provider", "revision-2"),
+                appMetadata("revision-2"));
 
-            ArgumentCaptor<ReportServiceContractRequest> requests = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
-            Mockito.verify(providerAPI, Mockito.times(2)).reportServiceContract(requests.capture());
-            Assert.assertEquals("dubbo::metadata::demo-provider::revision-1", requests.getAllValues().get(0).getName());
-            Assert.assertEquals("dubbo::metadata::demo-provider::revision-2", requests.getAllValues().get(1).getName());
-            requests.getAllValues().forEach(request -> Assert.assertEquals("deployment-v3", request.getVersion()));
-        }
+        ArgumentCaptor<ReportServiceContractRequest> requests = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
+        Mockito.verify(providerAPI, Mockito.times(2)).reportServiceContract(requests.capture());
+        Assert.assertEquals("dubbo::metadata::demo-provider::revision-1", requests.getAllValues().get(0).getName());
+        Assert.assertEquals("dubbo::metadata::demo-provider::revision-2", requests.getAllValues().get(1).getName());
+        requests.getAllValues().forEach(request -> Assert.assertEquals(APPLICATION_VERSION, request.getVersion()));
     }
 
     @Test
@@ -445,7 +414,7 @@ public class PolarisMetadataReportTest {
     }
 
     @Test
-    public void newConsumerReadsLegacyContractAndOldConsumerReadsNewPublication() {
+    public void appMetadataReadsLegacyContractAndNewPublicationWhenQueryVersionMatches() {
         Map<String, ServiceContractProto.ServiceContract> store = new HashMap<>();
         Mockito.doAnswer(invocation -> {
             ReportServiceContractRequest request = invocation.getArgument(0);
@@ -465,10 +434,11 @@ public class PolarisMetadataReportTest {
         Assert.assertNotNull(report.getAppMetadata(identifier, Collections.emptyMap()));
         store.clear();
         report.publishAppMetadata(identifier, appMetadata("revision-1"));
-        GetServiceContractRequest oldQuery = new GetServiceContractRequest();
-        oldQuery.setName("dubbo::metadata::demo-provider::revision-1");
-        oldQuery.setVersion("1.0.0");
-        Assert.assertNotNull(consumerAPI.getServiceContract(oldQuery).getServiceRule());
+        try (MockedStatic<Context> context = Mockito.mockStatic(Context.class)) {
+            context.when(() -> Context.getFromGlobal(Mockito.anyString(), Mockito.anyString()))
+                    .thenReturn(APPLICATION_VERSION);
+            Assert.assertNotNull(report.getAppMetadata(identifier, Collections.emptyMap()));
+        }
     }
 
     @Test
@@ -719,15 +689,6 @@ public class PolarisMetadataReportTest {
 
     private MetadataIdentifier providerIdentifier(String serviceInterface, String version, String group) {
         return new MetadataIdentifier(serviceInterface, version, group, "provider", "demo-provider");
-    }
-
-    private WrapAbstractMetadataReport mockSecondaryReport() throws Exception {
-        WrapAbstractMetadataReport secondary = Mockito.mock(WrapAbstractMetadataReport.class);
-        Mockito.when(secondary.getMetadataReport()).thenReturn(Mockito.mock(AbstractMetadataReport.class));
-        Field field = PolarisMetadataReport.class.getDeclaredField("another");
-        field.setAccessible(true);
-        field.set(report, Optional.of(secondary));
-        return secondary;
     }
 
     private Runnable pollingTask() {

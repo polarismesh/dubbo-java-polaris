@@ -137,26 +137,9 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     // 保存应用的元数据 运维用
     @Override
     protected void doStoreProviderMetadata(MetadataIdentifier providerMetadataIdentifier, String serviceDefinitions) {
-        RuntimeException primaryFailure = null;
-        try {
-            storeProviderDefinition(providerMetadataIdentifier, serviceDefinitions);
-        } catch (RuntimeException failure) {
-            primaryFailure = failure;
-        }
-        try {
-            another.ifPresent(
-                    proxyReport -> proxyReport.doStoreProviderMetadata(providerMetadataIdentifier, serviceDefinitions));
-        } catch (RuntimeException secondaryFailure) {
-            if (primaryFailure == null) {
-                throw secondaryFailure;
-            }
-            if (primaryFailure != secondaryFailure) {
-                primaryFailure.addSuppressed(secondaryFailure);
-            }
-        }
-        if (primaryFailure != null) {
-            throw primaryFailure;
-        }
+        storeProviderDefinition(providerMetadataIdentifier, serviceDefinitions);
+        another.ifPresent(
+                proxyReport -> proxyReport.doStoreProviderMetadata(providerMetadataIdentifier, serviceDefinitions));
     }
 
     private void storeProviderDefinition(MetadataIdentifier identifier, String serviceDefinition) {
@@ -171,7 +154,7 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
             InterfaceDescriptor current = request.getInterfaceDescriptors().get(0);
             localDefinitions.put(current.getPath(), current);
             request.setInterfaceDescriptors(new ArrayList<>(localDefinitions.values()));
-            sendServiceContract(request);
+            reportServiceContract(request);
         }
     }
 
@@ -348,8 +331,10 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
      * @param req {@link ReportServiceContractRequest}
      */
     private boolean reportServiceContract(ReportServiceContractRequest req) {
+        req.setNamespace(config.getNamespace());
+        req.setProtocol(Consts.DUBBO_PROTOCOL);
         try {
-            sendServiceContract(req);
+            providerAPI.reportServiceContract(req);
             return true;
         } catch (PolarisException e) {
             logger.error(
@@ -360,12 +345,6 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
             );
             return false;
         }
-    }
-
-    private void sendServiceContract(ReportServiceContractRequest request) {
-        request.setNamespace(config.getNamespace());
-        request.setProtocol(Consts.DUBBO_PROTOCOL);
-        providerAPI.reportServiceContract(request);
     }
 
     /**
