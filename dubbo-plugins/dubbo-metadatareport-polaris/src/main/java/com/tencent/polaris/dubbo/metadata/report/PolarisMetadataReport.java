@@ -99,10 +99,24 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
     // 保存应用的元数据
     @Override
     protected void doStoreProviderMetadata(MetadataIdentifier providerMetadataIdentifier, String serviceDefinitions) {
+        RuntimeException primaryFailure = null;
         try {
             storeProviderDefinition(providerMetadataIdentifier, serviceDefinitions);
-        } finally {
+        } catch (RuntimeException failure) {
+            primaryFailure = failure;
+        }
+        try {
             another.ifPresent(proxyReport -> proxyReport.doStoreProviderMetadata(providerMetadataIdentifier, serviceDefinitions));
+        } catch (RuntimeException secondaryFailure) {
+            if (primaryFailure == null) {
+                throw secondaryFailure;
+            }
+            if (primaryFailure != secondaryFailure) {
+                primaryFailure.addSuppressed(secondaryFailure);
+            }
+        }
+        if (primaryFailure != null) {
+            throw primaryFailure;
         }
     }
 
@@ -138,15 +152,19 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
             return another.map(proxyReport -> proxyReport.getServiceDefinition(metadataIdentifier)).orElse(null);
         }
 
-        List<ServiceContractProto.InterfaceDescriptor> descriptors = result.get().getInterfacesList();
-        for (ServiceContractProto.InterfaceDescriptor descriptor : descriptors) {
-            if (Objects.equals(descriptor.getName(), metadataIdentifier.getIdentifierKey())
-                    || (PROVIDER_SIDE.equals(metadataIdentifier.getSide()) && descriptor.getMethod().isEmpty()
-                    && Objects.equals(descriptor.getPath(), metadataIdentifier.getServiceInterface()))) {
+        String identifierKey = metadataIdentifier.getIdentifierKey();
+        String pathFallback = null;
+        for (ServiceContractProto.InterfaceDescriptor descriptor : result.get().getInterfacesList()) {
+            if (Objects.equals(descriptor.getName(), identifierKey)) {
                 return descriptor.getContent();
             }
+            if (pathFallback == null && PROVIDER_SIDE.equals(metadataIdentifier.getSide())
+                    && descriptor.getMethod().isEmpty()
+                    && Objects.equals(descriptor.getPath(), metadataIdentifier.getServiceInterface())) {
+                pathFallback = descriptor.getContent();
+            }
         }
-        return null;
+        return pathFallback;
     }
 
     @Override

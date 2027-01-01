@@ -179,6 +179,45 @@ public class PolarisMetadataReportTest {
     }
 
     @Test
+    public void providerMetadataPreservesPrimaryFailureWhenBothReportsFail() throws Exception {
+        MetadataIdentifier identifier = providerIdentifier(SERVICE_KEY, "1.0.0", "");
+        PolarisException primaryFailure = new PolarisException(ErrorCode.API_TIMEOUT);
+        Mockito.when(providerAPI.reportServiceContract(Mockito.any(ReportServiceContractRequest.class)))
+                .thenThrow(primaryFailure);
+        RuntimeException secondaryFailure = failSecondaryReport(identifier);
+
+        RuntimeException thrown = Assert.assertThrows(RuntimeException.class,
+                () -> report.doStoreProviderMetadata(identifier, "definition"));
+
+        Assert.assertSame(primaryFailure, thrown);
+        Assert.assertArrayEquals(new Throwable[]{secondaryFailure}, thrown.getSuppressed());
+    }
+
+    @Test
+    public void providerMetadataPropagatesSecondaryFailureWhenPrimarySucceeds() throws Exception {
+        MetadataIdentifier identifier = providerIdentifier(SERVICE_KEY, "1.0.0", "");
+        RuntimeException secondaryFailure = failSecondaryReport(identifier);
+
+        Assert.assertSame(secondaryFailure, Assert.assertThrows(RuntimeException.class,
+                () -> report.doStoreProviderMetadata(identifier, "definition")));
+        Mockito.verify(providerAPI).reportServiceContract(Mockito.any(ReportServiceContractRequest.class));
+    }
+
+    @Test
+    public void getProviderDefinitionPrefersExactNameOverEarlierPathMatch() {
+        MetadataIdentifier identifier = providerIdentifier(SERVICE_KEY, "1.0.0", "");
+        ServiceRuleResponse response = responseWithContract(ServiceContractProto.ServiceContract.newBuilder()
+                .addInterfaces(ServiceContractProto.InterfaceDescriptor.newBuilder()
+                        .setName("dubbo::metadata::1.0.0::provider::demo-provider").setPath(SERVICE_KEY).setContent("fallback"))
+                .addInterfaces(ServiceContractProto.InterfaceDescriptor.newBuilder()
+                        .setName(identifier.getIdentifierKey()).setPath(SERVICE_KEY).setContent("exact"))
+                .build());
+        Mockito.when(consumerAPI.getServiceContract(Mockito.any(GetServiceContractRequest.class))).thenReturn(response);
+
+        Assert.assertEquals("exact", report.getServiceDefinition(identifier));
+    }
+
+    @Test
     public void getProviderDefinitionUsesInterfacePathWhenDescriptorsShareContractName() {
         String contractName = "dubbo::metadata::1.0.0::provider::demo-provider";
         ServiceRuleResponse response = responseWithContract(ServiceContractProto.ServiceContract.newBuilder()
@@ -636,6 +675,17 @@ public class PolarisMetadataReportTest {
 
     private MetadataIdentifier providerIdentifier(String serviceInterface, String version, String group) {
         return new MetadataIdentifier(serviceInterface, version, group, "provider", "demo-provider");
+    }
+
+    private RuntimeException failSecondaryReport(MetadataIdentifier identifier) throws Exception {
+        WrapAbstractMetadataReport secondary = Mockito.mock(WrapAbstractMetadataReport.class);
+        Mockito.when(secondary.getMetadataReport()).thenReturn(Mockito.mock(AbstractMetadataReport.class));
+        RuntimeException failure = new IllegalStateException("secondary report failed");
+        Mockito.doThrow(failure).when(secondary).doStoreProviderMetadata(identifier, "definition");
+        Field field = PolarisMetadataReport.class.getDeclaredField("another");
+        field.setAccessible(true);
+        field.set(report, Optional.of(secondary));
+        return failure;
     }
 
     private Runnable pollingTask() {
