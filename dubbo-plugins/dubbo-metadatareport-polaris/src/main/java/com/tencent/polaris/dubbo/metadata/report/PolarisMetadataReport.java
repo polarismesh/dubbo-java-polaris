@@ -178,7 +178,7 @@ public class PolarisMetadataReport extends AbstractMetadataReport {
         List<InterfaceDescriptor> descriptors = new ArrayList<>(metadataInfo.getServices().size());
         metadataInfo.getServices().forEach((s, serviceInfo) -> {
             InterfaceDescriptor descriptor = new InterfaceDescriptor();
-            descriptor.setPath(serviceInfo.getName());
+            descriptor.setPath(serviceInfo.getMatchKey());
             descriptor.setMethod("");
             descriptor.setName(serviceInfo.getMatchKey());
             descriptor.setContent(JsonUtils.toJson(serviceInfo));

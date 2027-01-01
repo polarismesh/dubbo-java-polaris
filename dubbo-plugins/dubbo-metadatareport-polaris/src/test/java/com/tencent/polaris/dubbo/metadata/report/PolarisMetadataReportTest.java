@@ -255,6 +255,32 @@ public class PolarisMetadataReportTest {
     }
 
     @Test
+    public void publishAppMetadataUsesUniquePathForSameInterfaceWithDifferentVersions() {
+        MetadataInfo.ServiceInfo unversioned = new MetadataInfo.ServiceInfo(
+                SERVICE_KEY, "demo-group", "", "dubbo", 20880, SERVICE_KEY, Collections.emptyMap());
+        MetadataInfo.ServiceInfo versioned = new MetadataInfo.ServiceInfo(
+                SERVICE_KEY, "demo-group", "1.0.0", "dubbo", 20880, SERVICE_KEY, Collections.emptyMap());
+        Map<String, MetadataInfo.ServiceInfo> services = new HashMap<>();
+        services.put(unversioned.getMatchKey(), unversioned);
+        services.put(versioned.getMatchKey(), versioned);
+        MetadataInfo metadata = new MetadataInfo("demo-provider", "revision-1", services);
+
+        report.publishAppMetadata(
+                new SubscriberMetadataIdentifier("demo-provider", "revision-1"), metadata);
+
+        ArgumentCaptor<ReportServiceContractRequest> request =
+                ArgumentCaptor.forClass(ReportServiceContractRequest.class);
+        Mockito.verify(providerAPI).reportServiceContract(request.capture());
+        List<String> paths = request.getValue().getInterfaceDescriptors().stream()
+                .map(InterfaceDescriptor::getPath)
+                .distinct()
+                .collect(Collectors.toList());
+        Assert.assertEquals(2, paths.size());
+        Assert.assertTrue(paths.contains(unversioned.getMatchKey()));
+        Assert.assertEquals(versioned.getMatchKey(), paths.get(1));
+    }
+
+    @Test
     public void appMetadataRevisionsRemainDistinctWithLegacyVersion() {
         try (MockedStatic<Context> context = Mockito.mockStatic(Context.class)) {
             context.when(() -> Context.getFromGlobal(Mockito.anyString(), Mockito.anyString()))
