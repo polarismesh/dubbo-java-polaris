@@ -27,14 +27,24 @@ import com.tencent.polaris.api.pojo.ServiceInfo;
 import com.tencent.polaris.api.rpc.UnWatchServiceRequest;
 import com.tencent.polaris.api.rpc.WatchServiceRequest;
 import com.tencent.polaris.api.utils.StringUtils;
-import com.tencent.polaris.common.context.Context;
 import com.tencent.polaris.common.registry.PolarisOperator;
 import com.tencent.polaris.common.registry.PolarisOperators;
 import com.tencent.polaris.common.utils.Consts;
 import com.tencent.polaris.plugin.lossless.common.HttpLosslessActionProvider;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.ConcurrentHashSet;
+import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.registry.client.AbstractServiceDiscovery;
 import org.apache.dubbo.registry.client.DefaultServiceInstance;
 import org.apache.dubbo.registry.client.ServiceInstance;
@@ -42,11 +52,6 @@ import org.apache.dubbo.registry.client.event.ServiceInstancesChangedEvent;
 import org.apache.dubbo.registry.client.event.listener.ServiceInstancesChangedListener;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
-
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.stream.Collectors;
 
 public class PolarisServiceDiscovery extends AbstractServiceDiscovery {
 
@@ -76,7 +81,9 @@ public class PolarisServiceDiscovery extends AbstractServiceDiscovery {
             metadata = new HashMap<>();
         }
         metadata.replaceAll((s, s2) -> StringUtils.defaultString(s2));
-        String version = instance.getMetadata(Consts.INSTANCE_VERSION);
+        String version = applicationModel.getApplicationConfigManager().getApplication()
+                .map(ApplicationConfig::getVersion)
+                .orElse(null);
         int weight = Integer.parseInt(instance.getMetadata(Consts.INSTANCE_WEIGHT, "100"));
         if (operator.getPolarisConfig().isLosslessEnabled()) {
             doLosslessRegister(instance, metadata, version, weight);
@@ -86,7 +93,8 @@ public class PolarisServiceDiscovery extends AbstractServiceDiscovery {
         }
     }
 
-    private void doLosslessRegister(ServiceInstance instance, Map<String, String> metadata, String version, int weight) {
+    private void doLosslessRegister(ServiceInstance instance, Map<String, String> metadata, String version,
+            int weight) {
         DefaultBaseInstance baseInstance = new DefaultBaseInstance();
         baseInstance.setNamespace(operator.getPolarisConfig().getNamespace());
         baseInstance.setService(serviceName);
@@ -149,7 +157,7 @@ public class PolarisServiceDiscovery extends AbstractServiceDiscovery {
 
     @Override
     public void addServiceInstancesChangedListener(ServiceInstancesChangedListener
-                                                           listener) throws NullPointerException, IllegalArgumentException {
+            listener) throws NullPointerException, IllegalArgumentException {
         if (!instanceListeners.add(listener)) {
             return;
         }
@@ -175,7 +183,7 @@ public class PolarisServiceDiscovery extends AbstractServiceDiscovery {
 
     @Override
     public void removeServiceInstancesChangedListener(ServiceInstancesChangedListener
-                                                              listener) throws IllegalArgumentException {
+            listener) throws IllegalArgumentException {
         if (!instanceListeners.remove(listener)) {
             return;
         }
@@ -230,7 +238,8 @@ public class PolarisServiceDiscovery extends AbstractServiceDiscovery {
                 serviceInstances.add(serviceInstance);
             }
 
-            Set<ServiceInstancesChangedListener> listeners = serviceListeners.getOrDefault(service, Collections.emptySet());
+            Set<ServiceInstancesChangedListener> listeners = serviceListeners.getOrDefault(service,
+                    Collections.emptySet());
 
             ServiceInstancesChangedEvent changedEvent = new ServiceInstancesChangedEvent(serviceName, serviceInstances);
             listeners.forEach(listener -> listener.onEvent(changedEvent));

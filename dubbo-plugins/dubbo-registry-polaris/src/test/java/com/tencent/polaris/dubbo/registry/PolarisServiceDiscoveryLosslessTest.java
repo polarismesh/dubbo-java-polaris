@@ -152,10 +152,29 @@ public class PolarisServiceDiscoveryLosslessTest {
                 Mockito.eq("192.168.1.1"),
                 Mockito.eq(20880),
                 Mockito.eq("dubbo"),
-                Mockito.any(),
+                Mockito.nullable(String.class),
                 Mockito.anyInt(),
                 Mockito.anyMap());
         Mockito.verify(mockLosslessAPI, Mockito.never()).setLosslessActionProvider(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void doRegister_usesApplicationVersion() {
+        Mockito.when(mockConfig.isLosslessEnabled()).thenReturn(false);
+        applicationModel.getApplicationConfigManager().getApplication().get().setVersion("app-v1");
+        PolarisServiceDiscovery discovery = newDiscovery();
+        DefaultServiceInstance instance = newInstance();
+
+        discovery.doRegister(instance);
+
+        Mockito.verify(mockOperator).register(
+                Mockito.eq("demo-app"),
+                Mockito.eq("192.168.1.1"),
+                Mockito.eq(20880),
+                Mockito.eq("dubbo"),
+                Mockito.eq("app-v1"),
+                Mockito.anyInt(),
+                Mockito.anyMap());
     }
 
     @Test

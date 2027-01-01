@@ -169,8 +169,7 @@ public class PolarisMetadataReportTest {
         Mockito.when(providerAPI.reportServiceContract(Mockito.any(ReportServiceContractRequest.class)))
                 .thenThrow(timeout).thenReturn(null);
 
-        Assert.assertSame(timeout, Assert.assertThrows(PolarisException.class,
-                () -> report.doStoreProviderMetadata(first, "first definition")));
+        report.doStoreProviderMetadata(first, "first definition");
         report.doStoreProviderMetadata(second, "second definition");
 
         ArgumentCaptor<ReportServiceContractRequest> writes = ArgumentCaptor.forClass(ReportServiceContractRequest.class);
@@ -179,28 +178,31 @@ public class PolarisMetadataReportTest {
     }
 
     @Test
-    public void providerMetadataPreservesPrimaryFailureWhenBothReportsFail() throws Exception {
+    public void providerMetadataAttemptsSecondaryReportEvenWhenPrimaryFails() throws Exception {
         MetadataIdentifier identifier = providerIdentifier(SERVICE_KEY, "1.0.0", "");
-        PolarisException primaryFailure = new PolarisException(ErrorCode.API_TIMEOUT);
         Mockito.when(providerAPI.reportServiceContract(Mockito.any(ReportServiceContractRequest.class)))
-                .thenThrow(primaryFailure);
-        RuntimeException secondaryFailure = failSecondaryReport(identifier);
+                .thenThrow(new PolarisException(ErrorCode.API_TIMEOUT));
+        WrapAbstractMetadataReport secondary = mockSecondaryReport();
+        Mockito.doThrow(new IllegalStateException("secondary report failed"))
+                .when(secondary).doStoreProviderMetadata(identifier, "definition");
 
-        RuntimeException thrown = Assert.assertThrows(RuntimeException.class,
-                () -> report.doStoreProviderMetadata(identifier, "definition"));
+        report.doStoreProviderMetadata(identifier, "definition");
 
-        Assert.assertSame(primaryFailure, thrown);
-        Assert.assertArrayEquals(new Throwable[]{secondaryFailure}, thrown.getSuppressed());
+        Mockito.verify(providerAPI).reportServiceContract(Mockito.any(ReportServiceContractRequest.class));
+        Mockito.verify(secondary).doStoreProviderMetadata(identifier, "definition");
     }
 
     @Test
-    public void providerMetadataPropagatesSecondaryFailureWhenPrimarySucceeds() throws Exception {
+    public void providerMetadataDoesNotPropagateSecondaryFailureWhenPrimarySucceeds() throws Exception {
         MetadataIdentifier identifier = providerIdentifier(SERVICE_KEY, "1.0.0", "");
-        RuntimeException secondaryFailure = failSecondaryReport(identifier);
+        WrapAbstractMetadataReport secondary = mockSecondaryReport();
+        Mockito.doThrow(new IllegalStateException("secondary report failed"))
+                .when(secondary).doStoreProviderMetadata(identifier, "definition");
 
-        Assert.assertSame(secondaryFailure, Assert.assertThrows(RuntimeException.class,
-                () -> report.doStoreProviderMetadata(identifier, "definition")));
+        report.doStoreProviderMetadata(identifier, "definition");
+
         Mockito.verify(providerAPI).reportServiceContract(Mockito.any(ReportServiceContractRequest.class));
+        Mockito.verify(secondary).doStoreProviderMetadata(identifier, "definition");
     }
 
     @Test
@@ -229,6 +231,22 @@ public class PolarisMetadataReportTest {
         Mockito.when(consumerAPI.getServiceContract(Mockito.any(GetServiceContractRequest.class))).thenReturn(response);
 
         Assert.assertEquals("first definition", report.getServiceDefinition(providerIdentifier(SERVICE_KEY, "1.0.0", "")));
+    }
+
+    @Test
+    public void publishAppMetadataDoesNotPropagateFailuresFromEitherCenter() throws Exception {
+        SubscriberMetadataIdentifier identifier = new SubscriberMetadataIdentifier("demo-provider", "revision-1");
+        MetadataInfo metadata = appMetadata("revision-1");
+        Mockito.when(providerAPI.reportServiceContract(Mockito.any(ReportServiceContractRequest.class)))
+                .thenThrow(new IllegalStateException("Polaris report failed"));
+        AbstractMetadataReport secondary = mockSecondaryReport().getMetadataReport();
+        Mockito.doThrow(new IllegalStateException("secondary report failed"))
+                .when(secondary).publishAppMetadata(identifier, metadata);
+
+        report.publishAppMetadata(identifier, metadata);
+
+        Mockito.verify(providerAPI).reportServiceContract(Mockito.any(ReportServiceContractRequest.class));
+        Mockito.verify(secondary).publishAppMetadata(identifier, metadata);
     }
 
     @Test
@@ -703,15 +721,13 @@ public class PolarisMetadataReportTest {
         return new MetadataIdentifier(serviceInterface, version, group, "provider", "demo-provider");
     }
 
-    private RuntimeException failSecondaryReport(MetadataIdentifier identifier) throws Exception {
+    private WrapAbstractMetadataReport mockSecondaryReport() throws Exception {
         WrapAbstractMetadataReport secondary = Mockito.mock(WrapAbstractMetadataReport.class);
         Mockito.when(secondary.getMetadataReport()).thenReturn(Mockito.mock(AbstractMetadataReport.class));
-        RuntimeException failure = new IllegalStateException("secondary report failed");
-        Mockito.doThrow(failure).when(secondary).doStoreProviderMetadata(identifier, "definition");
         Field field = PolarisMetadataReport.class.getDeclaredField("another");
         field.setAccessible(true);
         field.set(report, Optional.of(secondary));
-        return failure;
+        return secondary;
     }
 
     private Runnable pollingTask() {
