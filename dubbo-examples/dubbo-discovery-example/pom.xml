@@ -17,6 +17,14 @@
         <module>dubbo-quick-provider</module>
         <module>dubbo-quick-consumer</module>
     </modules>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.apache.dubbo</groupId>
+            <artifactId>dubbo</artifactId>
+        </dependency>
+    </dependencies>
+
     <build>
         <pluginManagement>
             <plugins>

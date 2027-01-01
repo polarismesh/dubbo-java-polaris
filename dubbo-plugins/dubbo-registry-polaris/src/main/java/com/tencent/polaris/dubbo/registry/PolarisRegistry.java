@@ -67,7 +67,7 @@ public class PolarisRegistry extends FailbackRegistry {
 
     @Override
     public void doRegister(URL url) {
-        if (!shouldRegister(url)) {
+        if (!isProviderUrl(url)) {
             return;
         }
         LOGGER.info("[POLARIS] register service to polaris: {}", url);
@@ -90,7 +90,7 @@ public class PolarisRegistry extends FailbackRegistry {
         }
     }
 
-    private boolean shouldRegister(URL url) {
+    private boolean isProviderUrl(URL url) {
         return StringUtils.equals(url.getSide(), CommonConstants.PROVIDER);
     }
 
@@ -114,7 +114,7 @@ public class PolarisRegistry extends FailbackRegistry {
 
     @Override
     public void doUnregister(URL url) {
-        if (!shouldRegister(url)) {
+        if (!isProviderUrl(url)) {
             return;
         }
         LOGGER.info("[POLARIS] unregister service from polaris: {}", url);

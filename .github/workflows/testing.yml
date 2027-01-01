@@ -67,3 +67,21 @@ jobs:
         uses: codecov/codecov-action@v4
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  dubbo-33-compatibility:
+    name: Dubbo 3.3.5 compatibility
+    if: (github.base_ref || github.ref_name) == 'dubbo-3.2.x'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout codes
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'maven'
+      - name: Test SDK with Dubbo 3.3.5
+        run: >-
+          mvn -B clean test -Dapache.dubbo.version=3.3.5 --also-make
+          --projects :dubbo-registry-polaris,:dubbo-router-polaris,:dubbo-ratelimit-polaris,:dubbo-circuitbreaker-polaris,:dubbo-configcenter-polaris,:dubbo-metadatareport-polaris
